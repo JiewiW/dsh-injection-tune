@@ -191,9 +191,9 @@ test('卡片头状态徽标：自动精简计数 + 名单异步统计', () => {
   };
   const { tokens } = renderPanel({
     values: [{}, stats],
-    config: { dedupeRuntimeContext: true, suppressACPSection: false },
+    config: { dedupeRuntimeContext: true },
   });
-  assert.ok(tokens.includes('badgeOn{"on":2,"total":4}'), '外部拦截应有 2/4 项启用');
+  assert.ok(tokens.includes('badgeOn{"on":2,"total":3}'), '外部拦截应有 2/3 项启用（自动记忆+会话清单默认开，模型切换提示默认关）');
   assert.ok(tokens.includes('badgeOn{"on":1,"total":1}'), '去重卡片应显示 1/1');
   assert.ok(tokens.includes('badgeGateOn{"count":45,"denied":3}'), '工具名单徽标应显示已隐藏数');
   assert.ok(tokens.includes('badgeLoading'), '技能名单尚未回传时应显示读取中');
@@ -308,7 +308,11 @@ test('注入源排序面板渲染全文、展开/折叠、编辑、隐藏复选�
 });
 
 test('设置页注册为一级独立页面 settings.section，不再挂在内置插件页签下', () => {
-  assert.ok(source.includes("ctx.slots.inject(\n                'settings.section'"),
+  // Format-tolerant on purpose: this used to require the exact newline+indent
+  // between `inject(` and the slot name, so wrapping the call in
+  // `var dispose = ` (or any re-indent) failed the test while the registration
+  // itself was still correct. Assert the SLOT, not the whitespace.
+  assert.ok(/ctx\.slots\.inject\(\s*['"]settings\.section['"]/.test(source),
     '必须注册到 settings.section 一级导航槽位');
   assert.ok(!/slots\.inject\(\s*['"]settings\.plugins\.tab['"]/.test(source),
     '不应再注册到 settings.plugins.tab（内置插件页内标签）');

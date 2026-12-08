@@ -2,6 +2,25 @@
 
 本文件记录 dsh-injection-tune 的版本变更。历史版本（0.6.0 及以前）的详细说明见仓库提交记录与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+## 0.6.4
+
+### 移除
+
+- **删除 `suppressACPSection` 开关（整个功能下线）**。这个开关不是设计意图的一部分：它把 `name === 'billion-context'` 的 system-prompt section **整体替换**成一段硬编码的 `MINIMAL_ACP_STUB`，原文不留。
+  - 后果实测：`compress` 工具描述仅 1884 字符，不含 `HOW TO COMPRESS` / `KEEP VERBATIM` / `DROP` / `PRIORITY` 任何一段；而桩末尾那句「All detail — how to write summaries, tier-2 distill, tier-3 condense — lives in the compress/decompress/acp_status tool descriptions」是**错的**。结果是压缩写法指导两头落空，模型从未收到 `HOW_TO_COMPRESS_RULES`（6247 字符，含「DROP — extract the signal, discard the vessel」与「Consumed exploration … once you have extracted the facts you need」）。
+  - 该开关默认 `true` 且标了 `.volatile()`，用户 profile 未显式设置时**默认生效**，因此这是一个静默生效的默认值缺陷，而非可选项。
+  - 移除范围：`lib/host.js` 的整块替换逻辑与 `MINIMAL_ACP_STUB`、`lib/config.js` 的 schema 与默认值及 `isAnyEnabled` 联合项、`lib/client.js` 的设置页开关行与中英文案。
+  - 影响：外部拦截卡片从 4 项变为 3 项（自动记忆 + 会话清单默认开，模型切换提示默认关）。
+
+### 修复
+
+- **设置页注册测试的格式脆弱性**（`test/client-panel.test.mjs`）。原断言要求源码逐字含 `ctx.slots.inject(
+                'settings.section'`，把 `inject(` 与槽位名之间的换行与缩进也绑进了期望值——调用被包成 `var dispose = ctx.slots.inject(` 或任意重排缩进时测试就失败，而注册本身完全正确。改为断言槽位名（`/ctx\.slots\.inject\(\s*['"]settings\.section['"]/`），不再绑定空白字符。
+
+### 测试
+
+- 全量 `node --test`：**69/69 通过**（此前 68/69，唯一的失败即上述格式脆弱性断言）。
+
 ## 0.6.3
 
 ### 修复
