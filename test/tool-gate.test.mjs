@@ -392,3 +392,59 @@ test('已停用工具的 preview 仍能查到定义（不报 found:false）', as
     gate.dispose();
   }
 });
+
+test('已卸载插件的残留条目被标成 stale，真注册的隐藏工具不标（0.6.5）', async () => {
+  isolateHome();
+  const { gate } = await createScopedHarness(MODULE_URL);
+  try {
+    const snap = gate.update({ enabled: true, deny: ['mystery_tool', 'ghost_agent_tool'] });
+    const rows = snap.groups.flatMap((g) => g.tools);
+
+    // mystery_tool 仍在 knownNames 里（注册表事实），只是被 deny 隐藏 —— 它真存在。
+    const hidden = rows.find((t) => t.name === 'mystery_tool');
+    assert.ok(hidden, '被隐藏的真工具行必须还在');
+    assert.equal(hidden.denied, true);
+    assert.equal(hidden.stale, false, '真注册的工具不得被标成已卸载');
+    assert.equal(hidden.registered, true);
+
+    // ghost_agent_tool 只从 deny 名单里被「回忆」出来，任何作用域都没有它。
+    const ghost = rows.find((t) => t.name === 'ghost_agent_tool');
+    assert.ok(ghost, '残留条目仍须列出，否则用户无法清理');
+    assert.equal(ghost.stale, true, '界面据此标「已卸载」');
+    assert.equal(ghost.registered, false);
+    assert.equal(ghost.tokens, 0);
+
+    // 统计口径：只数残留条目，不把被隐藏的真工具算进去。
+    assert.equal(snap.totals.staleCount, 1);
+    assert.equal(snap.totals.deniedCount, 2);
+    const unknownGroup = snap.groups.find((g) => g.reason === 'none');
+    assert.equal(unknownGroup.staleCount, 1, '分组级也要给出残留计数');
+  } finally {
+    gate.dispose();
+  }
+});
+
+test('pruneStale 只清残留名单项，真注册的 deny 项原样保留', async () => {
+  isolateHome();
+  const { gate, tools } = await createScopedHarness(MODULE_URL);
+  try {
+    gate.update({ enabled: true, deny: ['mystery_tool', 'ghost_agent_tool', 'ghost_second'] });
+    const pruned = gate.update({ pruneStale: true });
+
+    assert.deepEqual(pruned.deny, ['mystery_tool'], '残留项被清掉，真工具项保留');
+    assert.equal(pruned.totals.staleCount, 0, '清完不再有残留');
+    assert.equal(pruned.totals.deniedCount, 1);
+    const names = pruned.groups.flatMap((g) => g.tools).map((t) => t.name);
+    assert.equal(names.includes('ghost_agent_tool'), false);
+    assert.equal(names.includes('ghost_second'), false);
+    assert.equal(names.includes('mystery_tool'), true, '真工具不能被顺手清掉');
+    // 清理后下发的 restrict 仍只含真实存在、且被 deny 的名字。
+    assert.deepEqual([...tools.deny].sort(), ['mystery_tool']);
+
+    // 幂等：没有残留时再点一次不改变任何东西。
+    const again = gate.update({ pruneStale: true });
+    assert.deepEqual(again.deny, ['mystery_tool']);
+  } finally {
+    gate.dispose();
+  }
+});

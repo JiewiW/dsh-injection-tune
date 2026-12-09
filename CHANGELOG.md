@@ -2,6 +2,24 @@
 
 本文件记录 dsh-injection-tune 的版本变更。历史版本（0.6.0 及以前）的详细说明见仓库提交记录与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+## 0.6.5
+
+### 修复
+
+- **工具门列出已卸载插件的幽灵条目，且刷新也不消失**（用户 2026-12-09 报告）。
+  - 现象：`dsh-agent`、`dsh-builtin-browser`、`@linxin666/dsh-client-ui-task-board` 等**已从 profile 卸载**的插件，其工具仍成框显示在「工具注入调优」页；点刷新无效。
+  - 根因有两层，都在 `lib/tool-gate.js`：
+    1. `collectTools()` 的**第三段兜底**把 `state.deny` 名单本身当事实来源无条件列出。名单是**落盘的配置**，工具卸载后名字仍留在里面，于是每次快照都被「回忆」出来。
+    2. `~/.dsh/injection-tune/tool-sources.json`（归属学习表）跨重启保留已卸载插件的包名映射，于是这些幽灵条目还能被归进一个看起来很真实的来源框（`reason: 'learned'`），进一步掩盖了「它已经不存在」这个事实。
+  - 为什么刷新没用：刷新只是重读 `snapshot()`，而 snapshot 的兜底逻辑是确定性的——每次都会把同一批残留条目补回来。
+  - 修复：新增 `registered` 字段区分两件本质不同的事。前两遍采集（`view().visible` 与内核 `knownNames`/`restrictableNames`）拿到的名字**都来自当前注册表，卸载即消失**，一律 `registered: true`；只有从 `state.deny` 名单里回忆出来的才 `registered: false`，快照层再投影成 `stale: true`。
+  - 界面：残留条目整行降透明 + 虚线「已卸载」徽标（`gateStaleTag`），悬停给出说明；分组标题与页面汇总各给出残留计数（`totals.staleCount` / `group.staleCount`），并出现一条提示条与「清理已卸载项」按钮（`POST {pruneStale: true}`）。
+  - **刻意不做后台自动清理**：残留条目仍列在界面上，因为用户可能就是故意留着某个暂时没加载的工具；只有显式点击「清理已卸载项」才会把 `registered !== true` 的名字从 deny 名单里删掉，真注册的 deny 项原样保留。
+
+### 测试
+
+- 新增 2 条：`已卸载插件的残留条目被标成 stale，真注册的隐藏工具不标`（断言被 deny 隐藏的 `mystery_tool` 是 `stale: false`、`registered: true`，而 `ghost_agent_tool` 是 `stale: true`、`tokens: 0`）、`pruneStale 只清残留名单项，真注册的 deny 项原样保留`（含幂等性断言）。全量 71 项通过。
+
 ## 0.6.4
 
 ### 移除
