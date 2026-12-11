@@ -448,3 +448,323 @@ test('pruneStale 只清残留名单项，真注册的 deny 项原样保留', asy
     gate.dispose();
   }
 });
+
+// ── 参数 schema 裁剪（丙档：纯机械、零 LLM）───────────────────────────────────
+
+/**
+ * 夹具：照着真实 bash / read 一类 schema 的形状写 —— 顶层注解、字段注解、
+ * 数值/长度约束、嵌套对象、数组元素对象、additionalProperties:false 全都在。
+ * 每次都返回新对象，避免用例之间互相改坏。
+ */
+function bashLikeSchema() {
+  return {
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    type: 'object',
+    properties: {
+      command: { type: 'string', title: 'Command', description: 'Shell command to run', minLength: 1 },
+      timeoutMs: { type: 'number', default: 120000, minimum: 1, maximum: 600000, description: 'Timeout in ms' },
+      sandbox_permissions: { type: 'string', description: 'Sandbox level', enum: ['workspace-write', 'danger-full-access'] },
+      options: {
+        type: 'object',
+        description: 'Nested options',
+        properties: {
+          retries: { type: 'integer', default: 3, description: 'Retry count' },
+          deep: { type: 'object', description: 'Too deep', properties: { x: { type: 'string', description: 'deep field' } }, required: ['x'] },
+        },
+        required: ['retries'],
+      },
+      tags: { type: 'array', description: 'tags', items: { type: 'string', pattern: '^[a-z]+$' } },
+      files: { type: 'array', items: { type: 'object', properties: { p: { type: 'string', description: 'path' } }, required: ['p'] } },
+    },
+    required: ['command'],
+    additionalProperties: false,
+  };
+}
+
+test('trimParameterSchema：只删注解、结构原样，三层以上折叠成类型占位', async () => {
+  const { trimParameterSchema } = await import(MODULE_URL);
+  const trimmed = trimParameterSchema(bashLikeSchema());
+  assert.equal(JSON.stringify(trimmed), JSON.stringify({
+    type: 'object',
+    properties: {
+      command: { type: 'string' },
+      timeoutMs: { type: 'number' },
+      sandbox_permissions: { type: 'string', enum: ['workspace-write', 'danger-full-access'] },
+      options: {
+        type: 'object',
+        properties: {
+          retries: { type: 'integer' },
+          // 第 2 层还在结构内：字段名与 required 留住，只有更深的 x 被折叠。
+          deep: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'] },
+        },
+        required: ['retries'],
+      },
+      tags: { type: 'array', items: { type: 'string' } },
+      // 数组元素对象属于同一层的字段结构：字段名 / required 必须留住（M1 回归）。
+      files: { type: 'array', items: { type: 'object', properties: { p: { type: 'string' } }, required: ['p'] } },
+    },
+    required: ['command'],
+    additionalProperties: false,
+  }));
+});
+
+test('trimParameterSchema：数组元素对象不被折掉——字段名、enum、required 全部留住', async () => {
+  const { trimParameterSchema } = await import(MODULE_URL);
+  // 真实 todo_write 的形状，正是旧规则会整块丢掉 content/status 的那一类。
+  const trimmed = trimParameterSchema({
+    type: 'object',
+    properties: {
+      todos: {
+        type: 'array',
+        description: '任务清单',
+        items: {
+          type: 'object',
+          description: '单条任务',
+          properties: {
+            content: { type: 'string', description: '内容' },
+            status: { type: 'string', enum: ['pending', 'in_progress', 'completed'], description: '状态' },
+          },
+          required: ['content', 'status'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['todos'],
+  });
+  assert.deepEqual(trimmed.properties.todos.items, {
+    type: 'object',
+    properties: { content: { type: 'string' }, status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] } },
+    required: ['content', 'status'],
+    additionalProperties: false,
+  });
+});
+
+test('trimParameterSchema：折叠后的 array 仍是合法 schema（四种 items 写法都带 items）', async () => {
+  const { trimParameterSchema } = await import(MODULE_URL);
+  // 放在第 3 层（会折叠的位置）逐个验证 items 写法，包括 tuple / boolean / 嵌套数组。
+  const trimmed = trimParameterSchema({
+    type: 'object',
+    properties: {
+      l1: {
+        type: 'object',
+        properties: {
+          l2: {
+            type: 'object',
+            properties: {
+              tuple: { type: 'array', items: [{ type: 'string' }, { type: 'number' }], description: '元组写法' },
+              boolItems: { type: 'array', items: false },
+              nested: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
+              byRef: { type: 'array', items: { $ref: '#/$defs/Thing' }, description: '引用元素' },
+              bare: { type: 'array', description: '压根没写 items' },
+              union: { type: 'array', items: { oneOf: [{ type: 'string' }, { type: 'number' }] } },
+            },
+          },
+        },
+      },
+    },
+    $defs: { Thing: { type: 'object', properties: { n: { type: 'string' } } } },
+  });
+  const inner = trimmed.properties.l1.properties.l2.properties;
+  assert.deepEqual(inner.tuple, { type: 'array', items: {} });
+  assert.deepEqual(inner.boolItems, { type: 'array', items: {} });
+  assert.deepEqual(inner.nested, { type: 'array', items: { type: 'array', items: { type: 'string' } } });
+  assert.deepEqual(inner.byRef, { type: 'array', items: { $ref: '#/$defs/Thing' } });
+  assert.deepEqual(inner.bare, { type: 'array', items: {} });
+  assert.deepEqual(inner.union, { type: 'array', items: {} });
+  for (const key of Object.keys(inner)) {
+    assert.ok(inner[key].items !== undefined, `${key} 的 array 必须带 items`);
+  }
+  // 幂等：折叠形态再裁一遍不能变。
+  assert.equal(JSON.stringify(trimParameterSchema(trimmed)), JSON.stringify(trimmed));
+});
+
+test('trimParameterSchema：属性名与关键字同名时不被误删（properties 下只认键名）', async () => {
+  const { trimParameterSchema } = await import(MODULE_URL);
+  const schema = {
+    type: 'object',
+    properties: {
+      description: { type: 'string', description: '字段名叫 description' },
+      title: { type: 'string', description: '字段名叫 title' },
+      format: { type: 'string', description: '字段名叫 format' },
+      default: { type: 'boolean', default: false },
+    },
+    required: ['description'],
+  };
+  const trimmed = trimParameterSchema(schema);
+  assert.deepEqual(Object.keys(trimmed.properties), ['description', 'title', 'format', 'default']);
+  assert.deepEqual(trimmed.properties.description, { type: 'string' });
+  assert.deepEqual(trimmed.properties.default, { type: 'boolean' }, '字段自己的 default 约束被删，但字段名保留');
+  assert.deepEqual(trimmed.required, ['description']);
+});
+
+test('trimParameterSchema：$ref/$defs 一起保留，引用不悬空', async () => {
+  const { trimParameterSchema } = await import(MODULE_URL);
+  const trimmed = trimParameterSchema({
+    type: 'object',
+    properties: { thing: { $ref: '#/$defs/Thing', description: '引用' } },
+    $defs: {
+      Thing: { type: 'object', description: '被引用', properties: { n: { type: 'string', description: '名' } }, required: ['n'] },
+    },
+  });
+  assert.equal(trimmed.properties.thing.$ref, '#/$defs/Thing');
+  assert.deepEqual(trimmed.$defs.Thing, { type: 'object', properties: { n: { type: 'string' } }, required: ['n'] });
+});
+
+test('trimParameterSchema：超长 enum 原样保留，不截断不改写', async () => {
+  const { trimParameterSchema } = await import(MODULE_URL);
+  const values = Array.from({ length: 30 }, (_, i) => `v${i}`);
+  const trimmed = trimParameterSchema({ type: 'object', properties: { mode: { type: 'string', enum: values, description: '30 个取值' } } });
+  assert.deepEqual(trimmed.properties.mode.enum, values);
+});
+
+test('trimParameterSchema：幂等、字节稳定、不改入参、循环引用不死循环', async () => {
+  const { trimParameterSchema } = await import(MODULE_URL);
+  const schema = bashLikeSchema();
+  const snapshot = JSON.stringify(schema);
+  const once = trimParameterSchema(schema);
+  const first = JSON.stringify(once);
+  assert.equal(JSON.stringify(trimParameterSchema(once)), first, '幂等：trim(trim(x)) === trim(x)');
+  assert.equal(JSON.stringify(trimParameterSchema(schema)), first, '确定性：同一输入连算两次逐字节相同');
+  assert.equal(JSON.stringify(schema), snapshot, '入参一个字节都不许动');
+
+  // 非对象入参原样返回（宿主偶尔给 boolean schema）。
+  assert.equal(trimParameterSchema(undefined), undefined);
+  assert.equal(trimParameterSchema(null), null);
+  assert.equal(trimParameterSchema(true), true);
+
+  // 内存里真有循环引用时也不能打死递归。
+  const cyclic = { type: 'object', properties: {} };
+  cyclic.properties.self = cyclic;
+  const cyclicTrimmed = trimParameterSchema(cyclic);
+  assert.equal(cyclicTrimmed.properties.self.type, 'object');
+});
+
+test('trimParameterSchema：共享子对象（DAG）不会指数膨胀，仍有界且幂等', async () => {
+  const { trimParameterSchema } = await import(MODULE_URL);
+  // 同一个子 schema 被 properties / items / oneOf 三处复用，逐层复用 14 次：
+  // 逐路径展开会是指数级，必须有节点预算收口（否则每步投影就能把宿主内存打爆）。
+  let shared = { type: 'object', properties: { x: { type: 'string', description: '叶子' } } };
+  for (let i = 0; i < 14; i += 1) {
+    shared = { type: 'object', properties: { a: shared }, items: shared, oneOf: [shared] };
+  }
+  const trimmed = trimParameterSchema(shared);
+  assert.ok(JSON.stringify(trimmed).length < 150000, '输出规模必须有界');
+  assert.equal(JSON.stringify(trimParameterSchema(trimmed)), JSON.stringify(trimmed), '收口后仍幂等');
+  // 预算远大于真实 schema（实测单工具最多 33 个节点），所以正常输入不受影响。
+  const normal = trimParameterSchema(bashLikeSchema());
+  assert.equal(JSON.stringify(normal).includes('command'), true);
+});
+
+/** 每个用例一套独立原型：投影包装按原型只装一次，新类保证每次都是干净起点。 */
+async function createParamHarness(defs) {
+  const { createToolGate } = await import(MODULE_URL);
+  class LocalTools {
+    constructor(store) {
+      this.defs = store;
+      this.deny = new Set();
+    }
+    register() { return () => {}; }
+    view() { return { visible: this.defs, restrictableNames: new Set(this.defs.keys()) }; }
+    restrict() { return () => {}; }
+    schemaOf(definition) {
+      return { name: definition.name, description: definition.description, parameters: definition.parameters };
+    }
+  }
+  const store = defs instanceof Map ? defs : new Map(Object.entries(defs));
+  const tools = new LocalTools(store);
+  const scope = {
+    tools,
+    agents: { list: () => [] },
+    logger: { info: () => {}, warn: () => {} },
+    on: () => () => {},
+  };
+  return { gate: createToolGate(scope, scope.logger), tools };
+}
+
+test('参数裁剪：独立开关、默认关，开启后投影裁剪 parameters 而 description 不动', async () => {
+  isolateHome();
+  const readLike = {
+    name: 'read',
+    description: 'Read a UTF-8 text file. Use offset/limit to page. Never read files above the workspace root.',
+    parameters: {
+      type: 'object',
+      properties: { file_path: { type: 'string', description: '绝对路径' }, limit: { type: 'number', default: 2000 } },
+      required: ['file_path'],
+    },
+  };
+  const { gate, tools } = await createParamHarness({ read: readLike });
+  try {
+    assert.equal(gate.snapshot().paramSlim, false, '出厂关闭');
+    assert.equal(tools.schemaOf(readLike).parameters, readLike.parameters, '关着时 parameters 原引用直通');
+
+    const on = gate.update({ paramSlim: true });
+    assert.equal(on.paramSlim, true);
+    const projected = tools.schemaOf(readLike);
+    assert.equal(projected.description, readLike.description, '描述精简是另一个开关，不许被牵连');
+    assert.deepEqual(projected.parameters, {
+      type: 'object',
+      properties: { file_path: { type: 'string' }, limit: { type: 'number' } },
+      required: ['file_path'],
+    });
+    // 存储里的定义原封不动：关掉下一步就恢复原样。
+    assert.equal(readLike.parameters.properties.file_path.description, '绝对路径');
+    assert.equal(JSON.stringify(tools.schemaOf(readLike).parameters).includes('绝对路径'), false);
+
+    // 两个开关互不耦合：只开描述精简时 parameters 不裁。
+    gate.update({ paramSlim: false, slim: true, budget: 60 });
+    assert.equal(tools.schemaOf(readLike).parameters, readLike.parameters);
+    assert.notEqual(tools.schemaOf(readLike).description, readLike.description);
+
+    // dispose 后彻底透传。
+    gate.update({ paramSlim: true });
+    gate.dispose();
+    assert.equal(tools.schemaOf(readLike).parameters, readLike.parameters);
+  } finally {
+    gate.dispose();
+  }
+});
+
+test('参数裁剪：后注册的工具自动纳入（每步现算，无需任何清单）', async () => {
+  isolateHome();
+  const { gate, tools } = await createParamHarness({});
+  try {
+    gate.update({ paramSlim: true });
+    // 模拟「本插件加载之后才装上的第三个插件」注册新工具。
+    const late = {
+      name: 'late_tool',
+      description: 'Registered after the switch was turned on.',
+      parameters: { type: 'object', properties: { p: { type: 'string', description: '后注册工具的参数' } } },
+    };
+    tools.defs.set('late_tool', late);
+    assert.deepEqual(tools.schemaOf(late).parameters, { type: 'object', properties: { p: { type: 'string' } } });
+    // 快照里也能看到它的裁剪后体积，无需刷新或重算名单。
+    const row = gate.snapshot().groups.flatMap((g) => g.tools).find((t) => t.name === 'late_tool');
+    assert.equal(typeof row.effectiveTokens, 'number');
+    assert.ok(row.effectiveTokens < row.tokens, '裁剪后体积必须小于原体积');
+  } finally {
+    gate.dispose();
+  }
+});
+
+test('参数裁剪：豁免名单同样生效，快照给出按当前开关的真实体积', async () => {
+  isolateHome();
+  const fat = {
+    name: 'fat_tool',
+    description: 'A tool with a very long description. You must never skip it. Extra words here for padding.',
+    parameters: { type: 'object', properties: { q: { type: 'string', description: '查询语句，很长很长的一段说明文字' } } },
+  };
+  const { gate, tools } = await createParamHarness({ fat_tool: fat });
+  try {
+    const on = gate.update({ paramSlim: true });
+    const row = on.groups.flatMap((g) => g.tools).find((t) => t.name === 'fat_tool');
+    assert.ok(row.effectiveTokens < row.tokens, '不豁免时按裁剪后计');
+    assert.ok(on.totals.effectiveTokens <= on.totals.tokens);
+
+    gate.update({ exemptToggle: { name: 'fat_tool', exempt: true } });
+    assert.deepEqual(tools.schemaOf(fat).parameters, fat.parameters, '豁免 = 完整 schema 原样下发');
+    const exemptRow = gate.snapshot().groups.flatMap((g) => g.tools).find((t) => t.name === 'fat_tool');
+    assert.equal(exemptRow.effectiveTokens, exemptRow.tokens, '豁免后两个口径一致');
+  } finally {
+    gate.dispose();
+  }
+});

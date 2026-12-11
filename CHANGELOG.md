@@ -2,6 +2,27 @@
 
 本文件记录 dsh-injection-tune 的版本变更。历史版本（0.6.0 及以前）的详细说明见仓库提交记录与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+## 0.7.0
+
+### 新增
+
+- **参数 schema 裁剪（丙档）：纯机械、零 LLM，新增插件工具自动生效**。
+  - 动机：工具参数体积里 86% 是**字段级说明**这类注解，而模型正确调用靠的是结构。注解可以按写死的规则删掉，不需要任何模型参与 —— 也就不需要「每加一个插件工具就重跑一次 LLM 精简」这种维护成本。
+  - 规则三层，全部确定性：① 删注解/格式类关键字（`description`/`title`/`default`/`examples`/`example`/`deprecated`/`$comment`/`$schema`/`$id`/`pattern`/`minLength`/`maxLength`/`minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`/`multipleOf`/`format`/`contentMediaType`/`contentEncoding`/`readOnly`/`writeOnly`）；② 保留结构（`properties` 的**键名**一律不动，`type`/`required`/`enum`/`const`/`additionalProperties`/`items`/`oneOf`/`anyOf`/`allOf`/`$ref`/`$defs` 全留，`$defs` 与 `$ref` 必须成对保留否则引用悬空）；③ 有界（**只有字段名层级**算一层：顶层 0、字段 1、字段的字段 2、再下一层 3，第 3 层及更深的节点折叠成 `{type}`，只带 `enum`/`const`/`$ref`；`type:"array"` 的折叠节点**一律补一个合法 `items`** —— tuple / boolean / 嵌套数组 / `$ref` / 没写 items 五种写法都覆盖，因为 provider 对缺 `items` 的 array 直接 400；另有 256 层递归硬上限与 2000 节点输出预算——后者专治「同一子 schema 在多个键上复用」的 DAG 输入（逐路径展开是指数级，实测 14 层复用就会产出 1.2MB；真实 JSON 定义没有这种形状，但契约是「绝不弄坏工具表」，所以上闸）。
+  - 两处刻意放宽：`items` 与 `additionalProperties` **不加深字段层级**；折叠阈值取 3 而不是 2。
+    - 若按「每层子 schema 都 +1」在 2 层折叠，`todos: {type:'array', items:{type:'object', properties:{content,status}}}` 会被折成 `{type:'array', items:{type:'object'}}` —— 字段名整块消失，模型只能靠猜构造调用（实测真实 73 个工具里会丢掉 8 个工具、24 个字段名，涉及 `ask_user_question`/`todo_write`/`present`/`compress` 等）。
+    - 若阈值仍取 2，`workflow.phases[].title`、`ask_user_question.questions[].options[].label` 这类真实存在的第三层字段还会再丢 2 个工具、6 个字段名，而只多省 386 字符（≈96 token）。
+    - 最终在真实抓包上：**字段名丢失 0 个工具**，`type:"array"` 缺 `items` 的节点 0 个（原表本身也是 0）。
+  - 生效方式：接在 `lib/tool-gate.js` 已有的 `schemaOf` 投影包装里（描述精简之后），**每步请求现算**。因此后来新装插件注册的工具自动落在裁剪范围内，`~/.dsh/injection-tune/` 下不产生任何「工具 → 骨架」清单，也就没有需要重新生成的产物。
+  - 三条工程性质（都有用例守着）：确定性（不排序、不带时间戳，同一输入连算两次逐字节相同，否则每步都会打穿缓存前缀）、幂等（`trim(trim(x)) === trim(x)`）、不改入参（结果对象一律新建，`definition.parameters` 一个字节不动，关掉开关下一步即恢复；`enum`/`required` 这类只读数组按引用透出，任何调用方不得就地改写）。
+  - 开关：`state.paramSlim`（默认 `false`），与描述精简 `slim` **互不耦合**（可以只开其一）；沿用同一份「豁免」名单——豁免 = 该工具 schema 原样下发。
+  - 实测数据来源：真实会话抓包 `request/header`（76 个工具，按落盘 deny 名单排除 3 个后 73 个可见）：参数部分 **55,545 → 18,347 字符（-67.0%）**；工具表按线上整表 JSON 计 **72,370 → 35,172（-51.4%）**；若按「名称 + 原始描述截断 320 + 参数 JSON 长度」逐条求和且不扣每工具 JSON 外壳，则是 69,918 → 32,720（-53.2%）。幂等/确定性/入参不变在 73 个真实 schema 上 0 失败；真实数据里 `$ref` 出现 0 次，`$ref`/`$defs`/循环引用/超长 enum/tuple items 这些路径由合成用例覆盖。
+  - 界面：设置页「工具注入名单」卡片新增「参数 schema 裁剪」勾选框与说明；开启后页面多一行「按当前开关实际下发：工具表 ≈N token（不裁剪则是 ≈M；两者都不含已隐藏工具）」；每工具 token 徽标改读 `effectiveTokens`（服务端已把两个开关、豁免与 deny 一起算进 `chars`）。
+
+### 测试
+
+- 新增 11 条：`trimParameterSchema` 的 8 条纯函数用例（结构/数组元素对象不被折掉/折叠后 array 四种 items 写法都合法/键名与关键字同名/`$ref`+`$defs`/超长 enum 原样/幂等·字节稳定·不改入参·循环引用/共享子对象不指数膨胀）与 3 条集成用例（独立开关与投影、后注册工具自动纳入、豁免与 `effectiveTokens`）；`test/client-render.test.mjs` 3 条断言按新增的第三个顶层勾选框更新。全量 `node --test`：**82/82 通过**。
+
 ## 0.6.5
 
 ### 修复
