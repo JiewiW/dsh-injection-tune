@@ -430,3 +430,67 @@ test('旧版配置（deny + 全局 mode）自动迁移为逐技能规则，行�
   assert.equal(viaList.length, SKILLS.length);
   gate.dispose();
 });
+
+test('一键清理：只有技能根目录下的文件技能可删，其余一律拒绝', async () => {
+  const home = isolateHome();
+  const { deleteTargetOf } = await import(MODULE_URL);
+
+  // 目录形态：<...>/.dsh/skills/<name>/SKILL.md → 删整个目录。
+  const dirFile = path.join(home, '.dsh', 'skills', 'demo-skill', 'SKILL.md');
+  fs.mkdirSync(path.dirname(dirFile), { recursive: true });
+  fs.writeFileSync(dirFile, '---\nname: demo-skill\ndescription: x\n---\n', 'utf8');
+  assert.deepEqual(
+    deleteTargetOf({ provider: 'filesystem', path: dirFile }),
+    { kind: 'directory', path: path.join(home, '.dsh', 'skills', 'demo-skill') },
+  );
+
+  // 单文件形态：<...>/.agents/skills/<name>.md → 只删文件本身，不碰根目录。
+  const looseFile = path.join(home, '.agents', 'skills', 'loose.md');
+  assert.deepEqual(
+    deleteTargetOf({ provider: 'filesystem', path: looseFile }),
+    { kind: 'file', path: looseFile },
+  );
+
+  // 非文件来源 / 没有 path / 不在技能根目录下：都不能删。
+  assert.deepEqual(deleteTargetOf({ provider: 'runtime', path: looseFile }), { reason: 'external' });
+  assert.deepEqual(deleteTargetOf({ provider: 'filesystem' }), { reason: 'external' });
+  assert.deepEqual(
+    deleteTargetOf({ provider: 'filesystem', path: path.join(home, 'skills', 'demo-skill', 'SKILL.md') }),
+    { reason: 'unsafe' },
+  );
+  assert.deepEqual(
+    deleteTargetOf({ provider: 'filesystem', path: path.join(home, '.dsh', 'skills', 'gone', 'SKILL.md') }),
+    { reason: 'unsafe' },
+  );
+});
+
+test('一键清理：只处理仍为 hide 且可清理的技能，其余跳过且不动文件', async () => {
+  isolateHome();
+  const { gate } = await createHarness(MODULE_URL);
+  try {
+    await gate.update({
+      enabled: true,
+      rules: { 'bundled-helper': 'hide', 'mystery-skill': 'hide', 'matlab-code-writing': 'headline' },
+    });
+    const flat = (await gate.snapshot()).groups.flatMap((group) => group.skills);
+    assert.equal(flat.find((item) => item.name === 'bundled-helper').deletable, false);
+    assert.equal(flat.find((item) => item.name === 'bundled-helper').blocked, 'external');
+    assert.equal(flat.find((item) => item.name === 'matlab-code-writing').deletable, false,
+      '没有 path 的 filesystem 技能同样不可删');
+
+    const result = await gate.purgeHidden(['bundled-helper', 'mystery-skill', 'matlab-code-writing', 'nope']);
+    assert.deepEqual(result.purge.purged, []);
+    assert.deepEqual(result.purge.failed, []);
+    const reasons = Object.fromEntries(result.purge.skipped.map((item) => [item.name, item.reason]));
+    assert.equal(reasons['bundled-helper'], 'external');
+    assert.equal(reasons['mystery-skill'], 'external');
+    assert.equal(reasons['matlab-code-writing'], 'not-hidden');
+    assert.equal(reasons.nope, 'not-hidden');
+    assert.equal(result.rules['bundled-helper'], 'hide', '被跳过的规则必须原样保留');
+
+    const empty = await gate.purgeHidden([]);
+    assert.equal(empty.ok, false);
+  } finally {
+    gate.dispose();
+  }
+});
