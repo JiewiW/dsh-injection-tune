@@ -44,13 +44,17 @@ class FakeTools {
     this.active = filter;
     return () => { this.active = null; };
   }
+  /** 与内核 `definitions()` 同形：可见定义的原始集合（header / schemas 的共同上游）。 */
+  definitions() {
+    return [...this.views.agent.values()];
+  }
   /** 与内核 `projectToolSchema` 同语义的单条投影。 */
   schemaOf(definition) {
     return { name: definition.name, description: definition.description, parameters: definition.parameters };
   }
-  /** 与宿主 0.2.2-rc.5 同形：模型侧拿的是 `schemas()` 的返回值（没有 schemaOf 出口）。 */
+  /** 与宿主 0.2.2-rc.5 同形：`schemas()` 内部经 `definitions()` 出栈。 */
   schemas() {
-    return [...this.views.agent.values()].map((definition) => this.schemaOf(definition));
+    return this.definitions().map((definition) => this.schemaOf(definition));
   }
 }
 
@@ -677,9 +681,11 @@ async function createParamHarness(defs) {
     register() { return () => {}; }
     view() { return { visible: this.defs, restrictableNames: new Set(this.defs.keys()) }; }
     restrict() { return () => {}; }
-    /** 宿主 0.2.2-rc.5 的模型侧出口（每个可见定义投影一条）。 */
+    /** 真实 header 的上游：agent-loop 取 executor.describe(tools.definitions())。 */
+    definitions() { return [...this.defs.values()]; }
+    /** 宿主 0.2.2-rc.5 的模型侧出口（内部经 definitions() 出栈）。 */
     schemas() {
-      return [...this.defs.values()].map((definition) => ({
+      return this.definitions().map((definition) => ({
         name: definition.name,
         description: definition.description,
         parameters: definition.parameters,
@@ -697,7 +703,7 @@ async function createParamHarness(defs) {
   return { gate: createToolGate(scope, scope.logger), tools };
 }
 
-test('钩子自适应：只有 schemas()（0.2.2-rc.5）与只有 schemaOf()（旧宿主）都必须生效', async () => {
+test('钩子自适应：有 definitions()（现行宿主）与只有 schemaOf()（旧宿主）都必须生效', async () => {
   isolateHome();
   const { createToolGate } = await import(MODULE_URL);
   const definition = {
@@ -706,17 +712,20 @@ test('钩子自适应：只有 schemas()（0.2.2-rc.5）与只有 schemaOf()（�
     parameters: { type: 'object', properties: { p: { type: 'string', description: '参数说明' } } },
   };
 
-  // ① 只有 schemas()（现行宿主）：不得因为缺 schemaOf 而静默失效。
-  class OnlySchemas {
+  // ① 现行宿主形态（0.2.2-rc.5）：header 由 executor.describe(definitions()) 生成，
+  //    没有 schemaOf。必须钩 definitions，否则真实请求头拿到的是全量 schema。
+  class OnlyDefinitions {
     constructor() { this.defs = new Map([['legacy_tool', definition]]); }
     register() { return () => {}; }
     view() { return { visible: this.defs, restrictableNames: new Set(this.defs.keys()) }; }
     restrict() { return () => {}; }
-    schemas() {
-      return [...this.defs.values()].map((d) => ({ name: d.name, description: d.description, parameters: d.parameters }));
+    definitions() { return [...this.defs.values()]; }
+    /** 与 dsh-tool-executor-native 同形：header 工具表的真实出口。 */
+    describe(tools) {
+      return { schemas: tools.map((d) => ({ name: d.name, description: d.description, parameters: d.parameters })) };
     }
   }
-  const modernTools = new OnlySchemas();
+  const modernTools = new OnlyDefinitions();
   const logs = [];
   const scopeA = {
     tools: modernTools,
@@ -727,10 +736,11 @@ test('钩子自适应：只有 schemas()（0.2.2-rc.5）与只有 schemaOf()（�
   const gateA = createToolGate(scopeA, scopeA.logger);
   try {
     gateA.update({ paramSlim: true, slim: true, budget: 60 });
-    const projected = modernTools.schemas()[0];
-    assert.deepEqual(projected.parameters, { type: 'object', properties: { p: { type: 'string' } } });
-    assert.notEqual(projected.description, definition.description);
-    assert.equal(logs.some((m) => m.includes('schemas')), false, '钩住了就不该告警');
+    // 关键断言：走 header 的真实链路，而不是只查 schemas()（后者与 header 无关）。
+    const headerTools = modernTools.describe(modernTools.definitions()).schemas;
+    assert.deepEqual(headerTools[0].parameters, { type: 'object', properties: { p: { type: 'string' } } });
+    assert.notEqual(headerTools[0].description, definition.description);
+    assert.equal(logs.some((m) => m.includes('definitions')), false, '钩住了就不该告警');
   } finally {
     gateA.dispose();
   }
@@ -775,7 +785,7 @@ test('钩子自适应：只有 schemas()（0.2.2-rc.5）与只有 schemaOf()（�
   };
   const gateC = createToolGate(scopeC, scopeC.logger);
   try {
-    assert.equal(warnLogs.some((m) => m.includes('schemas')), true, '钩不到任何投影出口时必须告警');
+    assert.equal(warnLogs.some((m) => m.includes('definitions')), true, '钩不到任何投影出口时必须告警');
   } finally {
     gateC.dispose();
   }

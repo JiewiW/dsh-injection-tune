@@ -2,6 +2,22 @@
 
 本文件记录 dsh-injection-tune 的版本变更。历史版本（0.6.0 及以前）的详细说明见仓库提交记录与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+## 0.7.2
+
+### 修复
+
+- **0.7.1 依然没有修好：`schemas()` 不是请求头的出口**。真实链路是
+  `agent-loop.preStep → systemPrompt.assemble → tools provider → executor.describe(tools.definitions(scope, toolSet)) → projectToolSchema(definition, false) → header.tools`。
+  `schemas()` 只服务界面/检查方，**不在 header 链路上**，所以 0.7.1 的钩子在真实会话里仍然零效果——参数裁剪与描述精简都没进过一次请求头。
+  - 现在改为钩 `tools.definitions()`：它是 header、提示词工具说明、`schemas()` 三者的共同上游，一次覆盖。无 `definitions()` 的老宿主才退回 `schemaOf`；两者都没有时按原逻辑告警。
+  - 存储里的 definition 不被改写（每次浅拷贝后只替换 `description` / `parameters`），执行回调等字段原样透出，关掉开关下一步即恢复。
+- **测试口径修正**：原「钩子自适应」用例把 `schemas()` 当作模型侧真实出口，等于验证了一条与 header 无关的路径——这就是 0.7.0/0.7.1 两次"测试全绿但线上零效果"的根因。现在夹具补上 `definitions()`，并新增 `describe(definitions())` 的 header 链路断言。
+
+### 验证
+
+- 真实会话 `request/header` 复核（73 个可见工具）：修复前 7 条 header 全是 `chars=88798~89673`、带 `description` 注解的工具 70~71 个；修复后应为参数注解 0、整表体积显著下降。
+- 全量 `node --test`：**83/83 通过**。
+
 ## 0.7.1
 
 ### 修复
