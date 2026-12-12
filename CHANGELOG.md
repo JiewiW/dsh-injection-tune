@@ -2,6 +2,18 @@
 
 本文件记录 dsh-injection-tune 的版本变更。历史版本（0.6.0 及以前）的详细说明见仓库提交记录与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+## 0.7.1
+
+### 修复
+
+- **工具表的投影钩子在新宿主上失效（说明精简与参数裁剪都不生效，界面却一切正常）**。插件一直包裹 `tools.schemaOf`；宿主 `@deepseek-ai/dsh-tools` 升到 0.2.2-rc.5 后**删掉了 `schemaOf`**，模型侧的投影改成 `schemas(scope, toolSet)` 内部直接 `definitions(...).map(d => projectToolSchema(d, true))`。旧代码在 `typeof prototype.schemaOf !== 'function'` 时直接 return，于是整条精简链路静默变成空操作 —— 这既让 0.7.0 的参数裁剪"上线即无效"，也让更早的说明精简在当前宿主上早已失效。
+  - 现在按可用性自适应：有 `schemaOf`（≤0.2.0-rc.2，`schemas`/`wireSchemas`/`sdkSchemas` 都经它出栈）就钩它；没有就钩 `schemas()`（≥0.2.2-rc.5）。两个都没有时**打一条 warn**（`tools service 既无 schemas() 也无 schemaOf()…`），不再静默。
+  - 用**真实宿主代码**验证：直接 import profile 里 0.2.2-rc.5 的 `projectToolSchema` 拼出同形 Tools 替身，开关前后描述 97→73 字符、参数 198→140 字符，存储定义不被改写，关掉即恢复。
+
+### 测试
+
+- 新增「钩子自适应」用例：只有 `schemas()`、只有 `schemaOf()`、两个都没有（必须告警）三种宿主形态各验一遍；其余投影断言改为走真实出口 `schemas()`。全量 `node --test`：**83/83 通过**。
+
 ## 0.7.0
 
 ### 新增

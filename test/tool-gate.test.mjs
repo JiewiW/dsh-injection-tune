@@ -44,9 +44,13 @@ class FakeTools {
     this.active = filter;
     return () => { this.active = null; };
   }
-  /** 与内核 schemaOf 同语义的单条投影（包装测试的基准）。 */
+  /** 与内核 `projectToolSchema` 同语义的单条投影。 */
   schemaOf(definition) {
     return { name: definition.name, description: definition.description, parameters: definition.parameters };
+  }
+  /** 与宿主 0.2.2-rc.5 同形：模型侧拿的是 `schemas()` 的返回值（没有 schemaOf 出口）。 */
+  schemas() {
+    return [...this.views.agent.values()].map((definition) => this.schemaOf(definition));
   }
 }
 
@@ -77,6 +81,14 @@ async function createHarness(moduleUrl) {
 }
 
 const MODULE_URL = new URL('../lib/tool-gate.js', import.meta.url).href;
+
+/**
+ * 从宿主 `schemas()` 出口按名字取一条投影 —— 与模型实际拿到的完全一致。
+ * （0.2.2-rc.5 起宿主没有 `schemaOf` 了，测试也必须走这条真实出口。）
+ */
+function projectedOf(tools, name) {
+  return tools.schemas().find((schema) => schema.name === name);
+}
 
 /**
  * 真实内核的 Tools 服务是**单实例**：agent.ctx.tools 与插件级 ctx.tools 指向它，
@@ -220,7 +232,7 @@ test('slimDescription：加权裁剪——预算内原样，超预算保纪律�
   assert.ok(zhPicked.includes('禁止删除系统文件'), '中文禁止句应保留');
 });
 
-test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，schemaOf 投影按状态生效', async () => {
+test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，schemas 投影按状态生效', async () => {
   isolateHome();
   const { gate, scopedTools, globalTools } = await createHarness(MODULE_URL);
   const definition = AGENT_DEFS.get('read');
@@ -228,7 +240,7 @@ test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，s
     // 默认关：投影原样。
     assert.equal(gate.snapshot().slim, false);
     assert.equal(gate.snapshot().budget, 320);
-    assert.equal(scopedTools.schemaOf(definition).description, definition.description);
+    assert.equal(projectedOf(scopedTools, 'read').description, definition.description);
 
     // 预算夹紧：越界回落边界值。
     assert.equal(gate.update({ budget: 1 }).budget, 80);
@@ -238,7 +250,7 @@ test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，s
     const slimOn = gate.update({ slim: true });
     assert.equal(slimOn.slim, true);
     // 同一 class 原型：globalTools / scopedTools 共享包装，都生效。
-    const projected = scopedTools.schemaOf(definition);
+    const projected = projectedOf(scopedTools, 'read');
     assert.notEqual(projected.description, definition.description);
     assert.ok(projected.description.length < definition.description.length);
     assert.ok(projected.description.includes('Never read files above'), 'never 纪律句按权重保留');
@@ -250,13 +262,13 @@ test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，s
     // 豁免：read 恢复完整，其余仍精简。
     const withExempt = gate.update({ exemptToggle: { name: 'read', exempt: true } });
     assert.deepEqual(withExempt.exempt, ['read']);
-    assert.equal(scopedTools.schemaOf(definition).description, definition.description);
-    const other = scopedTools.schemaOf(AGENT_DEFS.get('memory_note'));
+    assert.equal(projectedOf(scopedTools, 'read').description, definition.description);
+    const other = projectedOf(scopedTools, 'memory_note');
     assert.notEqual(other.description, AGENT_DEFS.get('memory_note').description);
 
     // 豁免可撤销。
     gate.update({ exemptToggle: { name: 'read', exempt: false } });
-    assert.notEqual(scopedTools.schemaOf(definition).description, definition.description);
+    assert.notEqual(projectedOf(scopedTools, 'read').description, definition.description);
 
     // snapshot 每工具带 slimTokens 与 exempt。
     const snap = gate.snapshot();
@@ -267,7 +279,7 @@ test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，s
     // 关掉精简：全体恢复原样；豁免名单与预算保留。
     const slimOff = gate.update({ slim: false });
     assert.equal(slimOff.slim, false);
-    assert.equal(scopedTools.schemaOf(definition).description, definition.description);
+    assert.equal(projectedOf(scopedTools, 'read').description, definition.description);
     assert.equal(slimOff.budget, 150);
     assert.deepEqual(globalTools === scopedTools, false);
   } finally {
@@ -313,11 +325,10 @@ test('preview：按需返回裁剪明细（kept 标记 + slim 文本），未知
 test('dispose 后投影回到透传（精简不再生效）', async () => {
   isolateHome();
   const { gate, scopedTools } = await createHarness(MODULE_URL);
-  const definition = AGENT_DEFS.get('read');
   gate.update({ slim: true, budget: 150 });
-  assert.notEqual(scopedTools.schemaOf(definition).description, definition.description);
+  assert.notEqual(projectedOf(scopedTools, 'read').description, AGENT_DEFS.get('read').description);
   gate.dispose();
-  assert.equal(scopedTools.schemaOf(definition).description, definition.description);
+  assert.equal(projectedOf(scopedTools, 'read').description, AGENT_DEFS.get('read').description);
 });
 
 // ── 回归：已停用的工具必须留在名单里，否则设置页连恢复入口都没有 ────────────
@@ -666,8 +677,13 @@ async function createParamHarness(defs) {
     register() { return () => {}; }
     view() { return { visible: this.defs, restrictableNames: new Set(this.defs.keys()) }; }
     restrict() { return () => {}; }
-    schemaOf(definition) {
-      return { name: definition.name, description: definition.description, parameters: definition.parameters };
+    /** 宿主 0.2.2-rc.5 的模型侧出口（每个可见定义投影一条）。 */
+    schemas() {
+      return [...this.defs.values()].map((definition) => ({
+        name: definition.name,
+        description: definition.description,
+        parameters: definition.parameters,
+      }));
     }
   }
   const store = defs instanceof Map ? defs : new Map(Object.entries(defs));
@@ -680,6 +696,90 @@ async function createParamHarness(defs) {
   };
   return { gate: createToolGate(scope, scope.logger), tools };
 }
+
+test('钩子自适应：只有 schemas()（0.2.2-rc.5）与只有 schemaOf()（旧宿主）都必须生效', async () => {
+  isolateHome();
+  const { createToolGate } = await import(MODULE_URL);
+  const definition = {
+    name: 'legacy_tool',
+    description: 'Keeps the first sentence. Second sentence is decoration. Never skip the guard. Extra padding sentence here.',
+    parameters: { type: 'object', properties: { p: { type: 'string', description: '参数说明' } } },
+  };
+
+  // ① 只有 schemas()（现行宿主）：不得因为缺 schemaOf 而静默失效。
+  class OnlySchemas {
+    constructor() { this.defs = new Map([['legacy_tool', definition]]); }
+    register() { return () => {}; }
+    view() { return { visible: this.defs, restrictableNames: new Set(this.defs.keys()) }; }
+    restrict() { return () => {}; }
+    schemas() {
+      return [...this.defs.values()].map((d) => ({ name: d.name, description: d.description, parameters: d.parameters }));
+    }
+  }
+  const modernTools = new OnlySchemas();
+  const logs = [];
+  const scopeA = {
+    tools: modernTools,
+    agents: { list: () => [] },
+    logger: { info: () => {}, warn: (m) => logs.push(m) },
+    on: () => () => {},
+  };
+  const gateA = createToolGate(scopeA, scopeA.logger);
+  try {
+    gateA.update({ paramSlim: true, slim: true, budget: 60 });
+    const projected = modernTools.schemas()[0];
+    assert.deepEqual(projected.parameters, { type: 'object', properties: { p: { type: 'string' } } });
+    assert.notEqual(projected.description, definition.description);
+    assert.equal(logs.some((m) => m.includes('schemas')), false, '钩住了就不该告警');
+  } finally {
+    gateA.dispose();
+  }
+
+  // ② 只有 schemaOf()（0.2.0-rc.2 等旧宿主）：退回包 schemaOf，仍然生效。
+  class OnlySchemaOf {
+    constructor() { this.defs = new Map([['legacy_tool', definition]]); }
+    register() { return () => {}; }
+    view() { return { visible: this.defs, restrictableNames: new Set(this.defs.keys()) }; }
+    restrict() { return () => {}; }
+    schemaOf(d) { return { name: d.name, description: d.description, parameters: d.parameters }; }
+    /** 旧宿主的 schemas() 内部会经 schemaOf 出栈。 */
+    schemas() { return [...this.defs.values()].map((d) => this.schemaOf(d)); }
+  }
+  const oldTools = new OnlySchemaOf();
+  const scopeB = {
+    tools: oldTools,
+    agents: { list: () => [] },
+    logger: { info: () => {}, warn: () => {} },
+    on: () => () => {},
+  };
+  const gateB = createToolGate(scopeB, scopeB.logger);
+  try {
+    gateB.update({ paramSlim: true });
+    assert.deepEqual(oldTools.schemas()[0].parameters, { type: 'object', properties: { p: { type: 'string' } } });
+  } finally {
+    gateB.dispose();
+  }
+
+  // ③ 两个出口都没有（宿主再次改名）：必须留下可见告警，而不是静默失效。
+  class NoHook {
+    register() { return () => {}; }
+    view() { return { visible: new Map([['legacy_tool', definition]]), restrictableNames: new Set(['legacy_tool']) }; }
+    restrict() { return () => {}; }
+  }
+  const warnLogs = [];
+  const scopeC = {
+    tools: new NoHook(),
+    agents: { list: () => [] },
+    logger: { info: () => {}, warn: (m) => warnLogs.push(m) },
+    on: () => () => {},
+  };
+  const gateC = createToolGate(scopeC, scopeC.logger);
+  try {
+    assert.equal(warnLogs.some((m) => m.includes('schemas')), true, '钩不到任何投影出口时必须告警');
+  } finally {
+    gateC.dispose();
+  }
+});
 
 test('参数裁剪：独立开关、默认关，开启后投影裁剪 parameters 而 description 不动', async () => {
   isolateHome();
@@ -695,11 +795,11 @@ test('参数裁剪：独立开关、默认关，开启后投影裁剪 parameters
   const { gate, tools } = await createParamHarness({ read: readLike });
   try {
     assert.equal(gate.snapshot().paramSlim, false, '出厂关闭');
-    assert.equal(tools.schemaOf(readLike).parameters, readLike.parameters, '关着时 parameters 原引用直通');
+    assert.equal(projectedOf(tools, 'read').parameters, readLike.parameters, '关着时 parameters 原引用直通');
 
     const on = gate.update({ paramSlim: true });
     assert.equal(on.paramSlim, true);
-    const projected = tools.schemaOf(readLike);
+    const projected = projectedOf(tools, 'read');
     assert.equal(projected.description, readLike.description, '描述精简是另一个开关，不许被牵连');
     assert.deepEqual(projected.parameters, {
       type: 'object',
@@ -708,17 +808,17 @@ test('参数裁剪：独立开关、默认关，开启后投影裁剪 parameters
     });
     // 存储里的定义原封不动：关掉下一步就恢复原样。
     assert.equal(readLike.parameters.properties.file_path.description, '绝对路径');
-    assert.equal(JSON.stringify(tools.schemaOf(readLike).parameters).includes('绝对路径'), false);
+    assert.equal(JSON.stringify(projectedOf(tools, 'read').parameters).includes('绝对路径'), false);
 
     // 两个开关互不耦合：只开描述精简时 parameters 不裁。
     gate.update({ paramSlim: false, slim: true, budget: 60 });
-    assert.equal(tools.schemaOf(readLike).parameters, readLike.parameters);
-    assert.notEqual(tools.schemaOf(readLike).description, readLike.description);
+    assert.equal(projectedOf(tools, 'read').parameters, readLike.parameters);
+    assert.notEqual(projectedOf(tools, 'read').description, readLike.description);
 
     // dispose 后彻底透传。
     gate.update({ paramSlim: true });
     gate.dispose();
-    assert.equal(tools.schemaOf(readLike).parameters, readLike.parameters);
+    assert.equal(projectedOf(tools, 'read').parameters, readLike.parameters);
   } finally {
     gate.dispose();
   }
@@ -736,7 +836,7 @@ test('参数裁剪：后注册的工具自动纳入（每步现算，无需任�
       parameters: { type: 'object', properties: { p: { type: 'string', description: '后注册工具的参数' } } },
     };
     tools.defs.set('late_tool', late);
-    assert.deepEqual(tools.schemaOf(late).parameters, { type: 'object', properties: { p: { type: 'string' } } });
+    assert.deepEqual(projectedOf(tools, 'late_tool').parameters, { type: 'object', properties: { p: { type: 'string' } } });
     // 快照里也能看到它的裁剪后体积，无需刷新或重算名单。
     const row = gate.snapshot().groups.flatMap((g) => g.tools).find((t) => t.name === 'late_tool');
     assert.equal(typeof row.effectiveTokens, 'number');
@@ -761,7 +861,7 @@ test('参数裁剪：豁免名单同样生效，快照给出按当前开关的�
     assert.ok(on.totals.effectiveTokens <= on.totals.tokens);
 
     gate.update({ exemptToggle: { name: 'fat_tool', exempt: true } });
-    assert.deepEqual(tools.schemaOf(fat).parameters, fat.parameters, '豁免 = 完整 schema 原样下发');
+    assert.deepEqual(projectedOf(tools, 'fat_tool').parameters, fat.parameters, '豁免 = 完整 schema 原样下发');
     const exemptRow = gate.snapshot().groups.flatMap((g) => g.tools).find((t) => t.name === 'fat_tool');
     assert.equal(exemptRow.effectiveTokens, exemptRow.tokens, '豁免后两个口径一致');
   } finally {
