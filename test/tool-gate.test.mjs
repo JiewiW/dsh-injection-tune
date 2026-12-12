@@ -720,6 +720,8 @@ test('钩子自适应：有 definitions()（现行宿主）与只有 schemaOf()�
     view() { return { visible: this.defs, restrictableNames: new Set(this.defs.keys()) }; }
     restrict() { return () => {}; }
     definitions() { return [...this.defs.values()]; }
+    /** 与 ToolsService 同形：header 组装唯一会调用的窄出口。 */
+    selectExecutor() { return this; }
     /** 与 dsh-tool-executor-native 同形：header 工具表的真实出口。 */
     describe(tools) {
       return { schemas: tools.map((d) => ({ name: d.name, description: d.description, parameters: d.parameters })) };
@@ -736,10 +738,13 @@ test('钩子自适应：有 definitions()（现行宿主）与只有 schemaOf()�
   const gateA = createToolGate(scopeA, scopeA.logger);
   try {
     gateA.update({ paramSlim: true, slim: true, budget: 60 });
-    // 关键断言：走 header 的真实链路，而不是只查 schemas()（后者与 header 无关）。
-    const headerTools = modernTools.describe(modernTools.definitions()).schemas;
+    // 关键断言：走 header 的真实链路 selectExecutor().describe()。
+    const headerTools = modernTools.selectExecutor().describe(modernTools.definitions()).schemas;
     assert.deepEqual(headerTools[0].parameters, { type: 'object', properties: { p: { type: 'string' } } });
     assert.notEqual(headerTools[0].description, definition.description);
+    // 前端高频路径必须保持原样：definitions() 不被改写，避免每次刷新重算裁剪。
+    assert.equal(modernTools.definitions()[0].parameters.properties.p.description, '参数说明');
+    assert.equal(modernTools.definitions()[0].description, definition.description);
     assert.equal(logs.some((m) => m.includes('definitions')), false, '钩住了就不该告警');
   } finally {
     gateA.dispose();

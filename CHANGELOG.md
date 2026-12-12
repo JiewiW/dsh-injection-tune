@@ -2,6 +2,23 @@
 
 本文件记录 dsh-injection-tune 的版本变更。历史版本（0.6.0 及以前）的详细说明见仓库提交记录与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+## 0.7.3
+
+### 修复
+
+- **0.7.2 把裁剪挂到了错误的热路径上，导致 web 端会话加载不出、工作区点不动**。
+  `tools.definitions()` 不只是请求头的上游：界面在工具列表、上下文视图、会话面板里会**高频轮询**它。每次轮询都对全部 73 个工具（其中 49 个是 chrome-devtools 的巨型 schema）重算一遍裁剪，事件循环被占满，后续 HTTP 请求全部排队——页面能返回，但会话/工作区接口 10 秒超时。用 curl 测首页（无页面轮询）时响应只有 102ms，因此极难从服务端日志发现。
+  - 现在只钩 `tools.selectExecutor(scope).describe(...)`：header 组装每步只调用一次，是**唯一必须裁剪**的窄出口；`definitions()` / `schemas()` 前端路径完全不碰，零额外开销。
+  - `definitions` 分支仅作为宿主没有 `selectExecutor` 时的兜底保留。
+
+### 验证
+
+- 真实会话 `request/header`（74 个可见工具，用户测试会话 `session-e1a177a2`）：
+  - 整表 **89,673 → 35,715 字符（-60.2%）**
+  - `description` 注解 **408 → 79**；带参数说明的工具 **71 → 5**（剩余是字段名就叫 `description` 的结构键）
+  - `$schema` 33 → 0，`default` 11 → 0
+- 全量 `node --test`：**83/83 通过**；「钩子自适应」用例新增断言：`definitions()` 必须保持原样，只有 `selectExecutor().describe()` 被改写。
+
 ## 0.7.2
 
 ### 修复
