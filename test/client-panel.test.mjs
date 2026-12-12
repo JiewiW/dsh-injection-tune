@@ -360,3 +360,19 @@ test('工具门徽标：后端只给 deniedCount 时也要报出隐藏数（回�
   assert.equal(last.count, 76, '总数应取 totals.count');
   assert.equal(last.denied, 41, '隐藏数必须取 totals.deniedCount，而不是恒为 0');
 });
+
+test('一键清理面板区分可删技能与 bundled/运行时技能，避免误读清理计数', () => {
+  assert.ok(source.includes('skillGatePurgeOpenTitle:'), '主按钮 hover 应解释总数与可删数');
+  assert.ok(source.includes('skillGatePurgeSummary:'), '面板顶部应有隐藏技能分类汇总');
+  assert.ok(source.includes('skillGatePurgeTokenBaseline:'), '右侧 tok 应标明隐藏前估算');
+  assert.ok(/确认清理已勾选的 \{n\} 个可删技能/.test(source),
+    '确认按钮应明确 n 是已勾选的可删技能数');
+  assert.ok(/bundled 技能不能删除源/.test(source),
+    'bundled 行应说明不能删除源');
+  assert.ok(/约 0 上下文成本/.test(source),
+    'bundled/隐藏行应说明隐藏后约 0 上下文成本');
+  assert.ok(source.includes("t('skillGatePurgeSummary', {"),
+    '渲染面板必须调用汇总文案，而不只是定义文案');
+  assert.ok(source.includes("t('skillGatePurgeTokenBaseline', { n: skill.tokens })"),
+    '每行 tok 必须走隐藏前估算文案');
+});
