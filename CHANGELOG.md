@@ -2,6 +2,13 @@
 
 本文件记录 dsh-injection-tune 的版本变更。历史版本（0.6.0 及以前）的详细说明见仓库提交记录与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+## 0.7.6
+
+### 修复
+
+- **工具来源标识随插件更名同步**：`compress` / `decompress` / `search_context` 三个压块工具及 `acp_` 前缀的来源由旧名 `billion-context-dsh` 改为 `dsh-proactive-compaction`。此前已安装实例仍把这三个工具标为旧插件，清理面板的来源显示与按来源过滤会出错；本次修复运行时标识。
+- 同步更新配置源码注释与变更记录中的旧名引用。
+
 ## 0.7.5
 
 ### 修复
@@ -118,7 +125,7 @@
 
 ### 移除
 
-- **删除 `suppressACPSection` 开关（整个功能下线）**。这个开关不是设计意图的一部分：它把 `name === 'billion-context'` 的 system-prompt section **整体替换**成一段硬编码的 `MINIMAL_ACP_STUB`，原文不留。
+- **删除 `suppressACPSection` 开关（整个功能下线）**。这个开关不是设计意图的一部分：它把 `name === 'dsh-proactive-compaction'` 的 system-prompt section **整体替换**成一段硬编码的 `MINIMAL_ACP_STUB`，原文不留。
   - 后果实测：`compress` 工具描述仅 1884 字符，不含 `HOW TO COMPRESS` / `KEEP VERBATIM` / `DROP` / `PRIORITY` 任何一段；而桩末尾那句「All detail — how to write summaries, tier-2 distill, tier-3 condense — lives in the compress/decompress/acp_status tool descriptions」是**错的**。结果是压缩写法指导两头落空，模型从未收到 `HOW_TO_COMPRESS_RULES`（6247 字符，含「DROP — extract the signal, discard the vessel」与「Consumed exploration … once you have extracted the facts you need」）。
   - 该开关默认 `true` 且标了 `.volatile()`，用户 profile 未显式设置时**默认生效**，因此这是一个静默生效的默认值缺陷，而非可选项。
   - 移除范围：`lib/host.js` 的整块替换逻辑与 `MINIMAL_ACP_STUB`、`lib/config.js` 的 schema 与默认值及 `isAnyEnabled` 联合项、`lib/client.js` 的设置页开关行与中英文案。
