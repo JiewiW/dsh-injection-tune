@@ -27,7 +27,7 @@ function isolateHome() {
   return dir;
 }
 
-/** tools 服务替身：原型有 register；view(scope) 按作用域返回不同视图。 */
+/** tools 服务替身：0.3.0 契约，getAll(scope) 返回 ToolDefinition[]，restrict 可装 deny。 */
 class FakeTools {
   constructor(views) {
     this.views = views;
@@ -35,26 +35,26 @@ class FakeTools {
     this.active = null;
   }
   register(definition) { this.registered = definition?.name; return () => {}; }
-  view(scope) {
+  getAll(scope) {
     const map = scope === undefined ? this.views.global : this.views.agent;
-    return { visible: map, restrictableNames: new Set(map.keys()) };
+    return [...map.values()];
   }
   restrict(filter) {
     this.restrictCalls.push(filter);
     this.active = filter;
     return () => { this.active = null; };
   }
-  /** 与内核 `definitions()` 同形：可见定义的原始集合（header / schemas 的共同上游）。 */
-  definitions() {
-    return [...this.views.agent.values()];
-  }
-  /** 与内核 `projectToolSchema` 同语义的单条投影。 */
-  schemaOf(definition) {
-    return { name: definition.name, description: definition.description, parameters: definition.parameters };
-  }
-  /** 与宿主 0.2.2-rc.5 同形：`schemas()` 内部经 `definitions()` 出栈。 */
+  /**
+   * 模拟 0.3.0 的 header provider：每次都经 getAll()（本插件的投影钩子包在它上面）
+   * 拿定义再 projectToolSchema。这样测试走的是与真实模型下发完全一致的路径。
+   */
   schemas() {
-    return this.definitions().map((definition) => this.schemaOf(definition));
+    // provider 每次 assembly 都带 agent scope 调 getAll，旧版这里写死 agent 视图。
+    return this.getAll('agent-scope').map((definition) => ({
+      name: definition.name,
+      description: definition.description,
+      parameters: definition.parameters,
+    }));
   }
 }
 
@@ -107,22 +107,25 @@ class ScopedFakeTools {
     this.deny = new Set();
   }
   register() { return () => {}; }
-  view(scope) {
+  getAll(scope) {
     const isGlobal = scope === undefined;
     const names = isGlobal ? this.globalNames : [...this.allDefs.keys()];
-    const visible = new Map();
+    const result = [];
     for (const name of names) {
       if (!isGlobal && this.deny.has(name)) continue;
-      visible.set(name, this.allDefs.get(name));
+      const def = this.allDefs.get(name);
+      if (def) result.push(def);
     }
-    return { visible, knownNames: new Set(names), restrictableNames: new Set(names) };
+    return result;
   }
   restrict(filter) {
     this.deny = new Set(filter.deny ?? []);
     return () => { this.deny = new Set(); };
   }
-  schemaOf(definition) {
-    return { name: definition.name, description: definition.description, parameters: definition.parameters };
+  schemas() {
+    return this.getAll().map((definition) => ({
+      name: definition.name, description: definition.description, parameters: definition.parameters,
+    }));
   }
 }
 
@@ -185,12 +188,12 @@ test('开启后装 restrict，关闭后撤销', async () => {
   }
 });
 
-test('未知工具名被交集筛掉，不会打挂 restrict', async () => {
+test('未知工具名也随 deny 下发（0.3.0 restrict 接受任意名字）', async () => {
   isolateHome();
   const { gate, scopedTools } = await createHarness(MODULE_URL);
   try {
     gate.update({ enabled: true, deny: ['read', 'ghost_tool'] });
-    assert.deepEqual(scopedTools.restrictCalls[0], { deny: ['read'] });
+    assert.deepEqual(scopedTools.restrictCalls[0], { deny: ['read', 'ghost_tool'] });
   } finally {
     gate.dispose();
   }
@@ -372,7 +375,7 @@ test('隐藏 agent 层工具：「未识别来源」分组不消失，置灰态�
   }
 });
 
-test('名单里当前未注册的工具仍列出（可恢复、可清理），且不下发给 restrict', async () => {
+test('名单里当前未注册的工具仍列出（可恢复、可清理），并随 deny 下发（0.3.0）', async () => {
   isolateHome();
   const { gate, tools } = await createScopedHarness(MODULE_URL);
   try {
@@ -382,7 +385,7 @@ test('名单里当前未注册的工具仍列出（可恢复、可清理），�
     assert.equal(row.denied, true, '界面据此置灰');
     assert.equal(row.tokens, 0, '体积未知就不编造');
     assert.equal(snap.totals.deniedCount, 1);
-    assert.equal(tools.deny.size, 0, '未知名字不能下发给 restrict（否则会抛错）');
+    assert.equal(tools.deny.has('ghost_agent_tool'), true, '0.3.0 restrict 接受尚未注册的名字，可直接下发');
 
     // 用户仍能从界面取消勾选把它从名单里清掉。
     const cleared = gate.update({ deny: [] });
@@ -453,7 +456,7 @@ test('pruneStale 只清残留名单项，真注册的 deny 项原样保留', asy
     assert.equal(names.includes('ghost_agent_tool'), false);
     assert.equal(names.includes('ghost_second'), false);
     assert.equal(names.includes('mystery_tool'), true, '真工具不能被顺手清掉');
-    // 清理后下发的 restrict 仍只含真实存在、且被 deny 的名字。
+    // 清理后 deny 名单只剩真工具，下发的 restrict 与之同步。
     assert.deepEqual([...tools.deny].sort(), ['mystery_tool']);
 
     // 幂等：没有残留时再点一次不改变任何东西。
@@ -679,13 +682,11 @@ async function createParamHarness(defs) {
       this.deny = new Set();
     }
     register() { return () => {}; }
-    view() { return { visible: this.defs, restrictableNames: new Set(this.defs.keys()) }; }
+    getAll() { return [...this.defs.values()]; }
     restrict() { return () => {}; }
-    /** 真实 header 的上游：agent-loop 取 executor.describe(tools.definitions())。 */
-    definitions() { return [...this.defs.values()]; }
-    /** 宿主 0.2.2-rc.5 的模型侧出口（内部经 definitions() 出栈）。 */
+    /** 0.3.0：模型侧出口经 getAll()（本插件投影包在此）。 */
     schemas() {
-      return this.definitions().map((definition) => ({
+      return this.getAll().map((definition) => ({
         name: definition.name,
         description: definition.description,
         parameters: definition.parameters,
@@ -711,6 +712,33 @@ test('钩子自适应：有 definitions()（现行宿主）与只有 schemaOf()�
     description: 'Keeps the first sentence. Second sentence is decoration. Never skip the guard. Extra padding sentence here.',
     parameters: { type: 'object', properties: { p: { type: 'string', description: '参数说明' } } },
   };
+
+  // ⓪ 当前宿主（0.3.0）：getAll() 是唯一投影读点，header provider 与插件读清单都走它。
+  class ModernGetAll {
+    constructor() { this.defs = new Map([['legacy_tool', definition]]); }
+    register() { return () => {}; }
+    getAll() { return [...this.defs.values()]; }
+    restrict() { return () => {}; }
+  }
+  const modernAll = new ModernGetAll();
+  const scopeAll = {
+    tools: modernAll,
+    agents: { list: () => [] },
+    logger: { info: () => {}, warn: () => {} },
+    on: () => () => {},
+  };
+  const gateAll = createToolGate(scopeAll, scopeAll.logger);
+  try {
+    gateAll.update({ paramSlim: true, slim: true, budget: 60 });
+    // getAll 出口被包：模型经它拿到的 definition 已裁剪。
+    const projected = modernAll.getAll()[0];
+    assert.notEqual(projected.description, definition.description);
+    assert.deepEqual(projected.parameters, { type: 'object', properties: { p: { type: 'string' } } });
+    // 存储原封不动，关掉可恢复。
+    assert.equal(definition.description.includes('decoration'), true);
+  } finally {
+    gateAll.dispose();
+  }
 
   // ① 现行宿主形态（0.2.2-rc.5）：header 由 executor.describe(definitions()) 生成，
   //    没有 schemaOf。必须钩 definitions，否则真实请求头拿到的是全量 schema。
@@ -790,7 +818,7 @@ test('钩子自适应：有 definitions()（现行宿主）与只有 schemaOf()�
   };
   const gateC = createToolGate(scopeC, scopeC.logger);
   try {
-    assert.equal(warnLogs.some((m) => m.includes('definitions')), true, '钩不到任何投影出口时必须告警');
+    assert.equal(warnLogs.some((m) => m.includes('getAll')), true, '钩不到任何投影出口时必须告警');
   } finally {
     gateC.dispose();
   }

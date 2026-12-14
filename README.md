@@ -48,7 +48,7 @@ DSH 的 agent 每一步都会重新组装请求：runtime-context 快照、技�
 
 逐条停用工具：被停用的工具整份 schema 不进请求。按注册来源分框列出，来源按「运行时捕获 → 落盘学习 → 内置对照表 → 未识别」四级解析，并在条目上标注依据。取消勾选即隐藏，改动即时生效。
 
-底层对每个 agent 各自调用一次 `tools.restrict({ deny })`：`restrict` 要求 agent 作用域，且对未知工具名直接抛错，因此下发前与 `view(agent).restrictableNames` 取交集；名单变化时先撤旧层再装新层。限制只作用于继承来的工具，agent 自己注册的工具不受影响。
+底层对每个 agent 各自调用一次 `tools.restrict({ deny })`：`restrict` 要求 agent 作用域（在 `agent.ctx.tools` 上调用）。宿主 0.3.0 起 `deny` 接受任意名字（含尚未注册的工具），不再需要取交集；唯独保留的 `run_code` 是宿主级 PTC 入口，禁止下发。名单变化时先撤旧层再装新层。限制只作用于继承来的工具，agent 自己注册的工具不受影响。
 
 **说明精简**（`slim`，默认关）。按关键词加权裁剪工具说明：硬纪律句（必须/禁止/拒绝）优先保留，其余装入预算（默认 320 字符，可配 80–4000）。只改工具级 `description`，`parameters` 不动。
 
@@ -56,7 +56,7 @@ DSH 的 agent 每一步都会重新组装请求：runtime-context 快照、技�
 
 `exempt` 对两个裁剪开关同时生效，勾选后该工具保留完整说明与完整参数。参数语义主要靠字段说明的工具（如 `memory_note` 的 `kind`/`content`）建议豁免。
 
-裁剪的挂载点只有一处：`tools.selectExecutor(scope).describe(...)`——请求头组装每步只调用一次，是唯一必须裁剪的窄出口。`tools.definitions()` / `schemas()` 属于界面高频轮询路径，**不在那里裁剪**：每次刷新都重算全部工具会让事件循环被占满，表现为 web 端会话加载不出、工作区点不动（0.7.2 的事故即此）。
+裁剪的挂载点是工具服务最内层的读取出口，随宿主版本自适应：0.3.0 起钩 `tools.getAll(scope)`（每次 system-prompt 组装都经它取 definition 再投影，header / 工具说明 / 界面共用）；旧宿主退回 `selectExecutor().describe()` → `definitions()` → `schemaOf()`。界面自身读清单时绕过本插件的包装，拿原始定义，保证「原文对照」与体积统计准确。不钩 `schemas()` 这类界面高频路径：每次刷新都重算全部工具会让事件循环被占满，表现为 web 端会话加载不出、工作区点不动（0.7.2 的事故即此）。
 
 ### 技能注入名单
 
@@ -124,7 +124,7 @@ DSH 的 agent 每一步都会重新组装请求：runtime-context 快照、技�
 ## 安装
 
 ```bash
-dsh plugin --profile web install github:JiewiW/dsh-injection-tune#v0.7.3
+dsh plugin --profile web install github:JiewiW/dsh-injection-tune#v0.7.7
 ```
 
 ## 测试
@@ -135,8 +135,9 @@ node --test
 
 ## 版本
 
-当前 **0.7.3**。完整变更见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
+当前 **0.7.7**。完整变更见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+- **0.7.7**：适配 DSH 0.3.0-rc.1 的工具 API——修复工具注入名单误报「不可用」，并把说明精简 / 参数裁剪的投影钩子迁到 `getAll()`。
 - **0.7.3**：把说明精简与参数裁剪从 `tools.definitions()` 移到 `tools.selectExecutor().describe()`。前者是界面高频轮询路径，每次刷新全量重算 73 个工具，会把事件循环占满，导致 web 端会话加载不出、工作区点不动。
 - **0.7.2**：不可用，改动踩到了上述高频路径，请勿安装。
 - **0.7.1**：按宿主可用性钩 `schemaOf` / `schemas()`。注意 `schemas()` 只服务界面自省与 PTC 函数签名，不在请求头链路上，因此该版本在 `dsh-tools@0.2.2-rc.5` 上裁剪并不生效。

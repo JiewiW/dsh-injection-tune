@@ -2,6 +2,16 @@
 
 本文件记录 dsh-injection-tune 的版本变更。历史版本（0.6.0 及以前）的详细说明见仓库提交记录与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+## 0.7.7
+
+### 修复
+
+- **工具注入名单在 DSH 0.3.0-rc.1 上显示「不可用 / host exposes no tools service」**。宿主 `ctx.tools` 删掉了 `view()`，改提供 `getAll(scope?)` / `restrict()`；插件仍以 `typeof tools.view === 'function'` 判定服务存在，于是把正常宿主误判为「无工具服务」，整扇门降级成空壳。现在服务探测改为 `getAll` / `view` 二选一（保留旧宿主兼容）。
+  - 工具清单采集（`collectTools`）与单工具预览（`preview`）改用 `getAll(scope)` 返回的定义数组，不再读 `view().visible` / `view().restrictableNames`。
+  - `restrict({deny})` 适配 0.3.0 契约：`deny` 接受任意名字，去掉旧的 restrictableNames 交集过滤；仅过滤宿主保留的 `run_code`（PTC 入口，禁止命名）。
+- **说明精简 / 参数裁剪在 0.3.0 上静默失效**。0.3.0 的工具 schema 由 `systemPrompt.tools` provider 在 ToolsService 构造时注册、每次 assembly 经 `getAll()` 取定义再 `projectToolSchema`；旧的 `selectExecutor().describe()` / `definitions()` / `schemaOf()` 钩子全部不存在，且晚包裹 `tools()` 拦不住已注册的 provider。现在把投影钩子移到 `getAll()`（所有出口的最内层读取点），插件自身读清单用 `rawGetAll` 绕过包装，保证「原文对照」与体积统计仍取原始定义；旧宿主钩子链保留为回退。
+- 更新工具门 README 描述与测试夹具到新 API 契约；全量工具门单测 **25/25 通过**，隔离实例（3099）页面端验证：面板渲染 39 项、toggle 即时生效、无控制台报错、combo 三片 `node --check` 通过。
+
 ## 0.7.6
 
 ### 修复
