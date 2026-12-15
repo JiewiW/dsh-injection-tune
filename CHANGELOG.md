@@ -2,6 +2,18 @@
 
 本文件记录 dsh-injection-tune 的版本变更。历史版本（0.6.0 及以前）的详细说明见仓库提交记录与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
+## 0.7.8
+
+### 修复
+
+- **开启「精简模式 / 参数裁剪」会让整个会话卡死、发不出消息**（0.7.7 回归）。根因是投影钩子挂在 `tools.getAll()` 上：
+  - `ToolStep.capture()` 就是 `resolveToolList(tools.getAll(agent))`，而 `ToolStep.declares(entry)` 用**对象身份**判定（`entries.get(name) === entry`）。0.7.7 在 getAll 出口返回 `{...definition}` 副本，执行期从 root 解析出的原对象永远判定成「本步没声明」，工具一调用就是 `UNKNOWN_TOOL`。
+  - getAll 同时是内核解析与界面轮询的读点，每次都要对 73 个工具（含 chrome-devtools 一族超长说明）重跑切句 + 23 条词典打分且**无缓存**。CPU profile 采样 100% 落在 `slimSplitSentences` / `slimScoreSentence`，事件循环被占满，`turn/start` 连落盘机会都没有，表现为「正在发送消息」永久卡住。
+- **投影钩子改挂到 `systemPrompt.assemble()`**。0.3.0 起 provider 产出的 `{name, description, parameters}` 快照只经 `assemble()` 返回值的 `tools` 字段离开内核（agent-loop 直接 `buildRequest(config, call, assembly.tools)`），既在热路径之外，也没有任何身份/回溯契约——这是唯一正确的裁剪点。`getAll()` 恢复原对象直通（新增回归用例断言）。
+- **精简结果加内容级缓存**：按「工具名 + 原始 description 文本 + 预算」校验，命中即复用。宿主每步都会重新克隆 schema，无法按对象身份建键，字符串比较是逐字节短路，成本远低于重算；描述变化（插件升级 / 换注册者）或预算变化都会自然失效。参数裁剪不缓存（线性重建且有界）。
+- 工具门 inject 依赖增加 `systemPrompt`（缺它只是不初始化门，其余注入精简特性照常工作）；钩不到出口时的告警文案同步改为 `systemPrompt.assemble()/definitions()/schemaOf()`。
+- 测试夹具改为与真宿主同形（`systemPrompt.assemble()` 走原型方法），全量单测 **87/87 通过**，其中新增：getAll 身份直通回归、缓存按描述/预算失效。
+
 ## 0.7.7
 
 ### 修复

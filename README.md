@@ -56,7 +56,7 @@ DSH 的 agent 每一步都会重新组装请求：runtime-context 快照、技�
 
 `exempt` 对两个裁剪开关同时生效，勾选后该工具保留完整说明与完整参数。参数语义主要靠字段说明的工具（如 `memory_note` 的 `kind`/`content`）建议豁免。
 
-裁剪的挂载点是工具服务最内层的读取出口，随宿主版本自适应：0.3.0 起钩 `tools.getAll(scope)`（每次 system-prompt 组装都经它取 definition 再投影，header / 工具说明 / 界面共用）；旧宿主退回 `selectExecutor().describe()` → `definitions()` → `schemaOf()`。界面自身读清单时绕过本插件的包装，拿原始定义，保证「原文对照」与体积统计准确。不钩 `schemas()` 这类界面高频路径：每次刷新都重算全部工具会让事件循环被占满，表现为 web 端会话加载不出、工作区点不动（0.7.2 的事故即此）。
+裁剪的挂载点是**请求头工具表的唯一出口**，随宿主版本自适应：0.3.0 起钩 `systemPrompt.assemble()` 返回值的 `tools`（provider 快照在此离开内核，agent-loop 直接把它塞进请求头）；旧宿主退回 `selectExecutor().describe()` → `definitions()` → `schemaOf()`。不钩 `tools.getAll()`：它同时是 `ToolStep.capture()` 的来源，而 `declares()` 用对象身份判定，返回副本会让本步所有工具被判成「未声明」；它也是界面/内核的高频读点，在那里扫正文会把事件循环占满（0.7.2 / 0.7.7 两次事故都是这条路径）。精简结果按「工具名 + 原文 + 预算」做内容级缓存，描述或预算变化自动失效。
 
 ### 技能注入名单
 
@@ -135,9 +135,10 @@ node --test
 
 ## 版本
 
-当前 **0.7.7**。完整变更见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
+当前 **0.7.8**。完整变更见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/JiewiW/dsh-injection-tune/releases)。
 
-- **0.7.7**：适配 DSH 0.3.0-rc.1 的工具 API——修复工具注入名单误报「不可用」，并把说明精简 / 参数裁剪的投影钩子迁到 `getAll()`。
+- **0.7.8**：修复投影钩子挂在 `tools.getAll()` 上的致命回归——`ToolStep.declares()` 用对象身份判定，副本让工具全部判成「未声明」；且 getAll 是高频读点、投影无缓存，CPU 打满后会话发不出消息。钩子改挂 `systemPrompt.assemble()`，精简结果加内容级缓存。
+- **0.7.7**：适配 DSH 0.3.0-rc.1 的工具 API——修复工具注入名单误报「不可用」。（其投影钩子迁移方案已在 0.7.8 修正。）
 - **0.7.3**：把说明精简与参数裁剪从 `tools.definitions()` 移到 `tools.selectExecutor().describe()`。前者是界面高频轮询路径，每次刷新全量重算 73 个工具，会把事件循环占满，导致 web 端会话加载不出、工作区点不动。
 - **0.7.2**：不可用，改动踩到了上述高频路径，请勿安装。
 - **0.7.1**：按宿主可用性钩 `schemaOf` / `schemas()`。注意 `schemas()` 只服务界面自省与 PTC 函数签名，不在请求头链路上，因此该版本在 `dsh-tools@0.2.2-rc.5` 上裁剪并不生效。

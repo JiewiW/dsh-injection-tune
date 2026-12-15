@@ -45,8 +45,8 @@ class FakeTools {
     return () => { this.active = null; };
   }
   /**
-   * 模拟 0.3.0 的 header provider：每次都经 getAll()（本插件的投影钩子包在它上面）
-   * 拿定义再 projectToolSchema。这样测试走的是与真实模型下发完全一致的路径。
+   * 模拟 0.3.0 的 tools provider 输出（`systemPrompt.assemble()` 下发的就是它）。
+   * 投影钩子装在这个 provider 结果之外，getAll 本身必须原样直通。
    */
   schemas() {
     // provider 每次 assembly 都带 agent scope 调 getAll，旧版这里写死 agent 视图。
@@ -67,31 +67,55 @@ const AGENT_DEFS = new Map([
   ['mystery_tool', { name: 'mystery_tool', description: 'Something nobody claims.', parameters: {} }],
 ]);
 
-/** 搭一个最小宿主：ctx.tools / ctx.logger / ctx.on / ctx.get('agents')。 */
+/**
+ * 0.3.0 宿主替身：`systemPrompt.assemble()` 是模型侧工具表的**唯一出口**
+ * （本插件的投影钩子装在这个原型上）。`assemble` 必须挂在原型上才和真宿主同形。
+ *
+ * @param {object} tools 提供 `schemas()` 的工具服务替身。
+ * @returns {object} systemPrompt 替身（同时挂到 `tools.systemPrompt` 上便于断言）。
+ */
+function attachSystemPrompt(tools) {
+  class FakeSystemPrompt {
+    async assemble() {
+      return { sections: [], contexts: [], variables: {}, tools: tools.schemas() };
+    }
+  }
+  tools.systemPrompt = new FakeSystemPrompt();
+  return tools.systemPrompt;
+}
+
+/** 搭一个最小宿主：ctx.tools / ctx.systemPrompt / ctx.logger / ctx.on / ctx.get('agents')。 */
 async function createHarness(moduleUrl) {
   const { createToolGate } = await import(moduleUrl);
   const scopedTools = new FakeTools({ global: new Map(), agent: AGENT_DEFS });
   const globalTools = new FakeTools({ global: new Map(), agent: AGENT_DEFS });
+  const systemPrompt = attachSystemPrompt(globalTools);
+  // 真宿主里全局 ctx.tools 与 agent.ctx.tools 是同一个服务、同一个 systemPrompt；
+  // 这里两个替身共享同一个 systemPrompt 实例，投影断言才与真实下发一致。
+  scopedTools.systemPrompt = systemPrompt;
   const agents = [{ id: 'a1', ctx: { tools: scopedTools } }];
   const logs = [];
   // createToolGate 收到的是 `ctx.inject` 回调里的上下文：服务直接挂在它上面。
   const scope = {
     tools: globalTools,
+    systemPrompt,
     agents: { list: () => agents },
     logger: { info: (m) => logs.push(['info', m]), warn: (m) => logs.push(['warn', m]) },
     on: () => () => {},
   };
-  return { gate: createToolGate(scope, scope.logger), scopedTools, logs };
+  return { gate: createToolGate(scope, scope.logger), scopedTools, globalTools, systemPrompt, logs };
 }
 
 const MODULE_URL = new URL('../lib/tool-gate.js', import.meta.url).href;
 
 /**
- * 从宿主 `schemas()` 出口按名字取一条投影 —— 与模型实际拿到的完全一致。
- * （0.2.2-rc.5 起宿主没有 `schemaOf` 了，测试也必须走这条真实出口。）
+ * 从宿主 `systemPrompt.assemble()` 出口按名字取一条投影 —— 与模型实际拿到的完全一致。
+ * 0.3.0 起工具 schema 只经这一个出口下发（0.7.7 曾钩 getAll，会破坏 ToolStep 的
+ * 对象身份判定，已修）。
  */
-function projectedOf(tools, name) {
-  return tools.schemas().find((schema) => schema.name === name);
+async function projectedOf(tools, name) {
+  const { tools: schemas } = await tools.systemPrompt.assemble();
+  return schemas.find((schema) => schema.name === name);
 }
 
 /**
@@ -247,7 +271,7 @@ test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，s
     // 默认关：投影原样。
     assert.equal(gate.snapshot().slim, false);
     assert.equal(gate.snapshot().budget, 320);
-    assert.equal(projectedOf(scopedTools, 'read').description, definition.description);
+    assert.equal((await projectedOf(scopedTools, 'read')).description, definition.description);
 
     // 预算夹紧：越界回落边界值。
     assert.equal(gate.update({ budget: 1 }).budget, 80);
@@ -256,8 +280,8 @@ test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，s
 
     const slimOn = gate.update({ slim: true });
     assert.equal(slimOn.slim, true);
-    // 同一 class 原型：globalTools / scopedTools 共享包装，都生效。
-    const projected = projectedOf(scopedTools, 'read');
+    // 同一原型：globalTools / scopedTools 共享同一个 systemPrompt 包装，都生效。
+    const projected = await projectedOf(scopedTools, 'read');
     assert.notEqual(projected.description, definition.description);
     assert.ok(projected.description.length < definition.description.length);
     assert.ok(projected.description.includes('Never read files above'), 'never 纪律句按权重保留');
@@ -269,13 +293,13 @@ test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，s
     // 豁免：read 恢复完整，其余仍精简。
     const withExempt = gate.update({ exemptToggle: { name: 'read', exempt: true } });
     assert.deepEqual(withExempt.exempt, ['read']);
-    assert.equal(projectedOf(scopedTools, 'read').description, definition.description);
-    const other = projectedOf(scopedTools, 'memory_note');
+    assert.equal((await projectedOf(scopedTools, 'read')).description, definition.description);
+    const other = await projectedOf(scopedTools, 'memory_note');
     assert.notEqual(other.description, AGENT_DEFS.get('memory_note').description);
 
     // 豁免可撤销。
     gate.update({ exemptToggle: { name: 'read', exempt: false } });
-    assert.notEqual(projectedOf(scopedTools, 'read').description, definition.description);
+    assert.notEqual((await projectedOf(scopedTools, 'read')).description, definition.description);
 
     // snapshot 每工具带 slimTokens 与 exempt。
     const snap = gate.snapshot();
@@ -286,7 +310,7 @@ test('精简模式：预算可调且夹紧，update 落盘、snapshot 回传，s
     // 关掉精简：全体恢复原样；豁免名单与预算保留。
     const slimOff = gate.update({ slim: false });
     assert.equal(slimOff.slim, false);
-    assert.equal(projectedOf(scopedTools, 'read').description, definition.description);
+    assert.equal((await projectedOf(scopedTools, 'read')).description, definition.description);
     assert.equal(slimOff.budget, 150);
     assert.deepEqual(globalTools === scopedTools, false);
   } finally {
@@ -333,9 +357,39 @@ test('dispose 后投影回到透传（精简不再生效）', async () => {
   isolateHome();
   const { gate, scopedTools } = await createHarness(MODULE_URL);
   gate.update({ slim: true, budget: 150 });
-  assert.notEqual(projectedOf(scopedTools, 'read').description, AGENT_DEFS.get('read').description);
+  assert.notEqual((await projectedOf(scopedTools, 'read')).description, AGENT_DEFS.get('read').description);
   gate.dispose();
-  assert.equal(projectedOf(scopedTools, 'read').description, AGENT_DEFS.get('read').description);
+  assert.equal((await projectedOf(scopedTools, 'read')).description, AGENT_DEFS.get('read').description);
+});
+
+test('精简缓存：描述变化立即失效，预算变化按新预算重算', async () => {
+  isolateHome();
+  const first = {
+    name: 'cached_tool',
+    description: 'First sentence here. Padding sentence one is quite long indeed. Padding sentence two is also long. Never skip the guard.',
+    parameters: {},
+  };
+  const { gate, tools } = await createParamHarness({ cached_tool: first });
+  try {
+    gate.update({ slim: true, budget: 80 });
+    const before = (await projectedOf(tools, 'cached_tool')).description;
+    assert.ok(before.length < first.description.length, '超预算的叙述句被裁');
+    assert.ok(before.includes('Never skip the guard.'), '纪律句按权重保留');
+
+    // 同名工具换了描述（插件升级 / 换注册者）：缓存必须按文本失效，不能下发上一版。
+    const second = 'Totally new first sentence. Another new sentence for padding and more filler words here. Never skip the guard.';
+    tools.defs.set('cached_tool', { ...first, description: second });
+    assert.equal(
+      (await projectedOf(tools, 'cached_tool')).description,
+      'Totally new first sentence. Never skip the guard.',
+    );
+
+    // 预算变化同样用新预算重算：放到 4000 后整段保留（只做空白归一）。
+    gate.update({ budget: 4000 });
+    assert.equal((await projectedOf(tools, 'cached_tool')).description, second);
+  } finally {
+    gate.dispose();
+  }
 });
 
 // ── 回归：已停用的工具必须留在名单里，否则设置页连恢复入口都没有 ────────────
@@ -684,7 +738,7 @@ async function createParamHarness(defs) {
     register() { return () => {}; }
     getAll() { return [...this.defs.values()]; }
     restrict() { return () => {}; }
-    /** 0.3.0：模型侧出口经 getAll()（本插件投影包在此）。 */
+    /** 0.3.0 provider 快照：assemble() 出口下发的就是这个形状。 */
     schemas() {
       return this.getAll().map((definition) => ({
         name: definition.name,
@@ -697,6 +751,7 @@ async function createParamHarness(defs) {
   const tools = new LocalTools(store);
   const scope = {
     tools,
+    systemPrompt: attachSystemPrompt(tools),
     agents: { list: () => [] },
     logger: { info: () => {}, warn: () => {} },
     on: () => () => {},
@@ -713,16 +768,22 @@ test('钩子自适应：有 definitions()（现行宿主）与只有 schemaOf()�
     parameters: { type: 'object', properties: { p: { type: 'string', description: '参数说明' } } },
   };
 
-  // ⓪ 当前宿主（0.3.0）：getAll() 是唯一投影读点，header provider 与插件读清单都走它。
-  class ModernGetAll {
+  // ⓪ 当前宿主（0.3.0）：工具 schema 只经 systemPrompt.assemble() 下发；
+  //    getAll() 是 ToolStep / 界面的读点，**必须原样**返回注册表对象。
+  class ModernTools {
     constructor() { this.defs = new Map([['legacy_tool', definition]]); }
     register() { return () => {}; }
     getAll() { return [...this.defs.values()]; }
     restrict() { return () => {}; }
+    schemas() {
+      return this.getAll().map((d) => ({ name: d.name, description: d.description, parameters: d.parameters }));
+    }
   }
-  const modernAll = new ModernGetAll();
+  const modernAll = new ModernTools();
+  const modernPrompt = attachSystemPrompt(modernAll);
   const scopeAll = {
     tools: modernAll,
+    systemPrompt: modernPrompt,
     agents: { list: () => [] },
     logger: { info: () => {}, warn: () => {} },
     on: () => () => {},
@@ -730,10 +791,14 @@ test('钩子自适应：有 definitions()（现行宿主）与只有 schemaOf()�
   const gateAll = createToolGate(scopeAll, scopeAll.logger);
   try {
     gateAll.update({ paramSlim: true, slim: true, budget: 60 });
-    // getAll 出口被包：模型经它拿到的 definition 已裁剪。
-    const projected = modernAll.getAll()[0];
-    assert.notEqual(projected.description, definition.description);
-    assert.deepEqual(projected.parameters, { type: 'object', properties: { p: { type: 'string' } } });
+    // assemble 出口被包：模型经它拿到的 schema 已裁剪。
+    const { tools: slimmed } = await modernPrompt.assemble();
+    assert.notEqual(slimmed[0].description, definition.description);
+    assert.deepEqual(slimmed[0].parameters, { type: 'object', properties: { p: { type: 'string' } } });
+    // 关键回归（0.7.7 的 bug）：getAll() 不得返回副本 —— ToolStep.declares() 用
+    // 对象身份判定（entries.get(name) === entry），副本会让本步每个工具都判成
+    // "未声明"，真实会话里一调用就 UNKNOWN_TOOL。
+    assert.equal(modernAll.getAll()[0], definition, 'getAll() 必须原对象直通');
     // 存储原封不动，关掉可恢复。
     assert.equal(definition.description.includes('decoration'), true);
   } finally {
@@ -818,7 +883,7 @@ test('钩子自适应：有 definitions()（现行宿主）与只有 schemaOf()�
   };
   const gateC = createToolGate(scopeC, scopeC.logger);
   try {
-    assert.equal(warnLogs.some((m) => m.includes('getAll')), true, '钩不到任何投影出口时必须告警');
+    assert.equal(warnLogs.some((m) => m.includes('assemble')), true, '钩不到任何投影出口时必须告警');
   } finally {
     gateC.dispose();
   }
@@ -838,11 +903,11 @@ test('参数裁剪：独立开关、默认关，开启后投影裁剪 parameters
   const { gate, tools } = await createParamHarness({ read: readLike });
   try {
     assert.equal(gate.snapshot().paramSlim, false, '出厂关闭');
-    assert.equal(projectedOf(tools, 'read').parameters, readLike.parameters, '关着时 parameters 原引用直通');
+    assert.equal((await projectedOf(tools, 'read')).parameters, readLike.parameters, '关着时 parameters 原引用直通');
 
     const on = gate.update({ paramSlim: true });
     assert.equal(on.paramSlim, true);
-    const projected = projectedOf(tools, 'read');
+    const projected = await projectedOf(tools, 'read');
     assert.equal(projected.description, readLike.description, '描述精简是另一个开关，不许被牵连');
     assert.deepEqual(projected.parameters, {
       type: 'object',
@@ -851,17 +916,17 @@ test('参数裁剪：独立开关、默认关，开启后投影裁剪 parameters
     });
     // 存储里的定义原封不动：关掉下一步就恢复原样。
     assert.equal(readLike.parameters.properties.file_path.description, '绝对路径');
-    assert.equal(JSON.stringify(projectedOf(tools, 'read').parameters).includes('绝对路径'), false);
+    assert.equal(JSON.stringify((await projectedOf(tools, 'read')).parameters).includes('绝对路径'), false);
 
     // 两个开关互不耦合：只开描述精简时 parameters 不裁。
     gate.update({ paramSlim: false, slim: true, budget: 60 });
-    assert.equal(projectedOf(tools, 'read').parameters, readLike.parameters);
-    assert.notEqual(projectedOf(tools, 'read').description, readLike.description);
+    assert.equal((await projectedOf(tools, 'read')).parameters, readLike.parameters);
+    assert.notEqual((await projectedOf(tools, 'read')).description, readLike.description);
 
     // dispose 后彻底透传。
     gate.update({ paramSlim: true });
     gate.dispose();
-    assert.equal(projectedOf(tools, 'read').parameters, readLike.parameters);
+    assert.equal((await projectedOf(tools, 'read')).parameters, readLike.parameters);
   } finally {
     gate.dispose();
   }
@@ -879,7 +944,7 @@ test('参数裁剪：后注册的工具自动纳入（每步现算，无需任�
       parameters: { type: 'object', properties: { p: { type: 'string', description: '后注册工具的参数' } } },
     };
     tools.defs.set('late_tool', late);
-    assert.deepEqual(projectedOf(tools, 'late_tool').parameters, { type: 'object', properties: { p: { type: 'string' } } });
+    assert.deepEqual((await projectedOf(tools, 'late_tool')).parameters, { type: 'object', properties: { p: { type: 'string' } } });
     // 快照里也能看到它的裁剪后体积，无需刷新或重算名单。
     const row = gate.snapshot().groups.flatMap((g) => g.tools).find((t) => t.name === 'late_tool');
     assert.equal(typeof row.effectiveTokens, 'number');
@@ -904,7 +969,7 @@ test('参数裁剪：豁免名单同样生效，快照给出按当前开关的�
     assert.ok(on.totals.effectiveTokens <= on.totals.tokens);
 
     gate.update({ exemptToggle: { name: 'fat_tool', exempt: true } });
-    assert.deepEqual(projectedOf(tools, 'fat_tool').parameters, fat.parameters, '豁免 = 完整 schema 原样下发');
+    assert.deepEqual((await projectedOf(tools, 'fat_tool')).parameters, fat.parameters, '豁免 = 完整 schema 原样下发');
     const exemptRow = gate.snapshot().groups.flatMap((g) => g.tools).find((t) => t.name === 'fat_tool');
     assert.equal(exemptRow.effectiveTokens, exemptRow.tokens, '豁免后两个口径一致');
   } finally {
